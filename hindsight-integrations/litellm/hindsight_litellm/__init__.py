@@ -156,6 +156,7 @@ _enabled = False
 # Store original functions for restoration
 _original_completion = None
 _original_acompletion = None
+_original_anthropic_messages = None
 
 
 @dataclass
@@ -622,10 +623,209 @@ async def _wrapped_acompletion(*args, **kwargs):
     return response
 
 
+def _anthropic_to_openai_messages(anthropic_kwargs: dict) -> List[dict]:
+    """Convert Anthropic-format kwargs to OpenAI-format messages using LiteLLM's adapter.
+
+    Falls back to a simple extraction if the adapter is unavailable.
+    """
+    try:
+        from litellm.llms.anthropic.experimental_pass_through.adapters.transformation import (
+            LiteLLMAnthropicMessagesAdapter,
+        )
+
+        adapter = LiteLLMAnthropicMessagesAdapter()
+        request = {
+            "model": anthropic_kwargs.get("model", "unknown"),
+            "messages": anthropic_kwargs.get("messages", []),
+            "max_tokens": anthropic_kwargs.get("max_tokens", 1024),
+        }
+        system = anthropic_kwargs.get("system")
+        if system:
+            request["system"] = system
+        openai_request, _ = adapter.translate_anthropic_to_openai(request)
+        return openai_request.get("messages", [])
+    except Exception:
+        # Fallback: basic conversion without the adapter
+        openai_messages = []
+        system = anthropic_kwargs.get("system")
+        if system:
+            openai_messages.append({"role": "system", "content": system})
+        for msg in anthropic_kwargs.get("messages", []):
+            role = msg.get("role", "user")
+            content = msg.get("content", "")
+            if isinstance(content, str):
+                openai_messages.append({"role": role, "content": content})
+            elif isinstance(content, list):
+                text_parts = [
+                    b.get("text", "")
+                    for b in content
+                    if isinstance(b, dict) and b.get("type") == "text"
+                ]
+                if text_parts:
+                    openai_messages.append({"role": role, "content": " ".join(text_parts)})
+        return openai_messages
+
+
+def _anthropic_response_to_openai(response):
+    """Convert an Anthropic response to an OpenAI-compatible ModelResponse using LiteLLM's adapter.
+
+    Falls back to a simple extraction if the adapter is unavailable.
+    """
+    try:
+        from litellm.types.utils import ModelResponse, Choices, Message
+
+        # Build a ModelResponse from the Anthropic response.
+        content_blocks = None
+        if hasattr(response, "content"):
+            content_blocks = response.content
+        elif isinstance(response, dict):
+            content_blocks = response.get("content", [])
+
+        assistant_text = ""
+        tool_calls = []
+        if content_blocks:
+            for block in content_blocks:
+                btype = getattr(block, "type", None) or (block.get("type") if isinstance(block, dict) else None)
+                if btype == "text":
+                    text = getattr(block, "text", None) or (block.get("text") if isinstance(block, dict) else "")
+                    assistant_text += text or ""
+                elif btype == "tool_use":
+                    import json
+                    name = getattr(block, "name", "") or (block.get("name", "") if isinstance(block, dict) else "")
+                    inp = getattr(block, "input", {}) or (block.get("input", {}) if isinstance(block, dict) else {})
+                    tool_calls.append({
+                        "id": getattr(block, "id", "") or (block.get("id", "") if isinstance(block, dict) else ""),
+                        "type": "function",
+                        "function": {"name": name, "arguments": json.dumps(inp) if isinstance(inp, dict) else str(inp)},
+                    })
+
+        message = Message(role="assistant", content=assistant_text or None)
+        if tool_calls:
+            message.tool_calls = tool_calls
+        return ModelResponse(choices=[Choices(index=0, message=message)])
+    except Exception:
+        # Fallback: build a minimal mock
+        class _MockMessage:
+            def __init__(self, content, tool_calls=None):
+                self.content = content
+                self.tool_calls = tool_calls or []
+        class _MockChoice:
+            def __init__(self, message):
+                self.message = message
+        class _MockResponse:
+            def __init__(self, choices):
+                self.choices = choices
+
+        text = ""
+        content_blocks = None
+        if hasattr(response, "content"):
+            content_blocks = response.content
+        elif isinstance(response, dict):
+            content_blocks = response.get("content", [])
+        if content_blocks:
+            for block in content_blocks:
+                btype = getattr(block, "type", None) or (block.get("type") if isinstance(block, dict) else None)
+                if btype == "text":
+                    text += getattr(block, "text", "") or (block.get("text", "") if isinstance(block, dict) else "")
+        return _MockResponse([_MockChoice(_MockMessage(text or None))])
+
+
+async def _anthropic_streaming_collector(async_iterator, openai_messages, model):
+    """Wrap an Anthropic streaming AsyncIterator to collect content and store on completion."""
+    collected_text: List[str] = []
+
+    async for chunk in async_iterator:
+        if isinstance(chunk, dict):
+            delta = chunk.get("delta", {})
+            if delta.get("type") == "text_delta":
+                collected_text.append(delta.get("text", ""))
+        elif hasattr(chunk, "delta"):
+            delta = chunk.delta
+            if hasattr(delta, "text"):
+                collected_text.append(delta.text)
+        yield chunk
+
+    # Stream finished — store collected conversation
+    config = get_config()
+    defaults = get_defaults()
+    if config and config.store_conversations and defaults and defaults.bank_id and collected_text:
+        assistant_text = "".join(collected_text)
+        if assistant_text:
+            # Build a mock OpenAI-style response for _store_conversation
+            class _MockMessage:
+                def __init__(self, content):
+                    self.content = content
+                    self.tool_calls = None
+            class _MockChoice:
+                def __init__(self, message):
+                    self.message = message
+            class _MockResponse:
+                def __init__(self, choices):
+                    self.choices = choices
+            mock_response = _MockResponse([_MockChoice(_MockMessage(assistant_text))])
+            _store_conversation(openai_messages, mock_response, model)
+
+
+async def _wrapped_anthropic_messages(*args, **kwargs):
+    """Wrapper for litellm.anthropic_messages with memory injection and storage.
+
+    Uses LiteLLM's built-in adapter to convert Anthropic format to OpenAI format,
+    then reuses the existing _inject_memories, _format_conversation_for_storage,
+    and _store_conversation functions.
+    """
+    config = get_config()
+
+    custom_query = kwargs.pop("hindsight_query", None)
+    custom_reflect_context = kwargs.pop("hindsight_reflect_context", None)
+
+    messages = kwargs.get("messages", [])
+    system = kwargs.get("system")
+    model = kwargs.get("model", "unknown")
+    is_streaming = kwargs.get("stream", False)
+
+    # Step 1: Inject memories (using OpenAI-format system message, then translate back)
+    if config and config.inject_memories and messages:
+        try:
+            injected = _inject_memories(
+                messages,
+                custom_query=custom_query,
+                custom_reflect_context=custom_reflect_context,
+            )
+            # _inject_memories adds an OpenAI system message at index 0.
+            # For Anthropic, move it to the top-level `system` kwarg.
+            if injected and injected[0].get("role") == "system":
+                memory_content = injected[0]["content"]
+                injected = injected[1:]
+                if system:
+                    kwargs["system"] = f"{system}\n\n{memory_content}"
+                else:
+                    kwargs["system"] = memory_content
+                kwargs["messages"] = injected
+        except Exception as e:
+            raise HindsightError(f"Failed to inject memories: {e}") from e
+
+    # Step 2: Call original
+    response = await _original_anthropic_messages(*args, **kwargs)
+
+    # Step 3: Store conversation
+    if config and config.store_conversations:
+        # Convert to OpenAI format using the adapter, then reuse existing storage
+        openai_messages = _anthropic_to_openai_messages(kwargs)
+
+        if is_streaming and hasattr(response, "__aiter__"):
+            return _anthropic_streaming_collector(response, openai_messages, model)
+        elif openai_messages:
+            openai_response = _anthropic_response_to_openai(response)
+            _store_conversation(openai_messages, openai_response, model)
+
+    return response
+
+
 def enable() -> None:
     """Enable Hindsight memory integration with LiteLLM.
 
-    This monkeypatches litellm.completion and litellm.acompletion to:
+    This monkeypatches litellm.completion, litellm.acompletion, and
+    litellm.anthropic_messages to:
     1. Inject relevant memories into prompts before LLM calls
     2. Store conversations to Hindsight after successful LLM calls
 
@@ -656,7 +856,7 @@ def enable() -> None:
     Raises:
         RuntimeError: If configure() or set_defaults() hasn't been called
     """
-    global _enabled, _original_completion, _original_acompletion
+    global _enabled, _original_completion, _original_acompletion, _original_anthropic_messages
 
     if _enabled:
         return  # Already enabled
@@ -680,6 +880,11 @@ def enable() -> None:
     litellm.completion = _wrapped_completion
     litellm.acompletion = _wrapped_acompletion
 
+    # Also patch anthropic_messages for Anthropic /v1/messages format
+    if hasattr(litellm, "anthropic_messages"):
+        _original_anthropic_messages = litellm.anthropic_messages
+        litellm.anthropic_messages = _wrapped_anthropic_messages
+
     _enabled = True
 
     if config.verbose:
@@ -696,7 +901,7 @@ def disable() -> None:
         >>> from hindsight_litellm import disable
         >>> disable()  # Stop memory integration
     """
-    global _enabled, _original_completion, _original_acompletion
+    global _enabled, _original_completion, _original_acompletion, _original_anthropic_messages
 
     if not _enabled:
         return  # Already disabled
@@ -708,6 +913,9 @@ def disable() -> None:
     if _original_acompletion is not None:
         litellm.acompletion = _original_acompletion
         _original_acompletion = None
+    if _original_anthropic_messages is not None:
+        litellm.anthropic_messages = _original_anthropic_messages
+        _original_anthropic_messages = None
 
     # Close cached HTTP client to avoid "Unclosed client session" warnings
     _close_client()

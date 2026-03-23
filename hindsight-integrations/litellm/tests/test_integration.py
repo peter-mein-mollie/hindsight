@@ -14,6 +14,8 @@ from hindsight_litellm import (
     is_configured,
     reset_config,
     MemoryInjectionMode,
+    _anthropic_to_openai_messages,
+    _anthropic_response_to_openai,
 )
 from hindsight_litellm.callbacks import HindsightCallback
 
@@ -162,6 +164,109 @@ class TestEnableDisable:
 
         # Should still be enabled
         assert is_enabled() is True
+
+
+class TestEnableAnthropicMessages:
+    """Tests for anthropic_messages monkeypatch in enable/disable."""
+
+    def setup_method(self):
+        cleanup()
+
+    def teardown_method(self):
+        cleanup()
+
+    def test_enable_patches_anthropic_messages(self):
+        """Test that enable() patches litellm.anthropic_messages."""
+        import litellm
+
+        original = litellm.anthropic_messages
+        configure(hindsight_api_url="http://localhost:8888")
+        enable()
+
+        assert litellm.anthropic_messages is not original
+        assert is_enabled() is True
+
+    def test_disable_restores_anthropic_messages(self):
+        """Test that disable() restores litellm.anthropic_messages."""
+        import litellm
+
+        original = litellm.anthropic_messages
+        configure(hindsight_api_url="http://localhost:8888")
+        enable()
+        disable()
+
+        assert litellm.anthropic_messages is original
+
+
+class TestAnthropicAdapter:
+    """Tests for Anthropic-to-OpenAI conversion via adapter."""
+
+    def test_simple_message_conversion(self):
+        """Test converting simple Anthropic messages to OpenAI format."""
+        kwargs = {
+            "model": "claude-sonnet-4-20250514",
+            "messages": [{"role": "user", "content": "Hello"}],
+        }
+        result = _anthropic_to_openai_messages(kwargs)
+        assert any(m.get("role") == "user" for m in result)
+
+    def test_system_message_conversion(self):
+        """Test that Anthropic system kwarg becomes OpenAI system message."""
+        kwargs = {
+            "model": "claude-sonnet-4-20250514",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "system": "You are helpful",
+        }
+        result = _anthropic_to_openai_messages(kwargs)
+        system_msgs = [m for m in result if m.get("role") == "system"]
+        assert len(system_msgs) > 0
+
+    def test_content_blocks_conversion(self):
+        """Test converting Anthropic content blocks to OpenAI format."""
+        kwargs = {
+            "model": "claude-sonnet-4-20250514",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "What is 2+2?"}],
+                }
+            ],
+        }
+        result = _anthropic_to_openai_messages(kwargs)
+        assert len(result) > 0
+
+    def test_response_conversion_text(self):
+        """Test converting Anthropic text response to OpenAI format."""
+
+        class MockResponse:
+            content = [type("Block", (), {"type": "text", "text": "Hello!"})()]
+
+        result = _anthropic_response_to_openai(MockResponse())
+        assert result.choices[0].message.content == "Hello!"
+
+    def test_response_conversion_dict_style(self):
+        """Test converting TypedDict-style Anthropic response."""
+        response = {"content": [{"type": "text", "text": "Hi there!"}]}
+        result = _anthropic_response_to_openai(response)
+        assert result.choices[0].message.content == "Hi there!"
+
+    def test_response_conversion_tool_use(self):
+        """Test converting Anthropic tool_use response to OpenAI format."""
+
+        class MockResponse:
+            content = [
+                type("Block", (), {
+                    "type": "tool_use",
+                    "id": "tool_1",
+                    "name": "search",
+                    "input": {"q": "cats"},
+                })()
+            ]
+
+        result = _anthropic_response_to_openai(MockResponse())
+        tool_calls = result.choices[0].message.tool_calls
+        assert tool_calls is not None
+        assert len(tool_calls) > 0
 
 
 class TestCallback:
