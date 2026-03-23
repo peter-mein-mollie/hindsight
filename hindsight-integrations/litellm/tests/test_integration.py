@@ -279,6 +279,108 @@ class TestFormatAnthropicConversation:
         assert "USER: Hello" in result
         assert "ASSISTANT" not in result
 
+    def test_thinking_blocks_in_response(self):
+        """Test that thinking blocks are stored."""
+        messages = [{"role": "user", "content": "Think about this"}]
+
+        class MockResponse:
+            content = [
+                type("Block", (), {"type": "thinking", "thinking": "Let me reason..."})(),
+                type("Block", (), {"type": "text", "text": "Here's my answer"})(),
+            ]
+
+        result = _format_anthropic_conversation_for_storage(messages, MockResponse())
+        assert "THINKING: Let me reason..." in result
+        assert "ASSISTANT: Here's my answer" in result
+
+    def test_redacted_thinking_in_response(self):
+        """Test that redacted thinking blocks are noted."""
+        messages = [{"role": "user", "content": "Think"}]
+
+        class MockResponse:
+            content = [
+                type("Block", (), {"type": "redacted_thinking", "data": "abc"})(),
+                type("Block", (), {"type": "text", "text": "Done"})(),
+            ]
+
+        result = _format_anthropic_conversation_for_storage(messages, MockResponse())
+        assert "THINKING: [redacted]" in result
+        assert "ASSISTANT: Done" in result
+
+    def test_image_placeholder_in_messages(self):
+        """Test that image content blocks get a placeholder."""
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image", "source": {"type": "base64", "data": "..."}},
+                    {"type": "text", "text": "What is this?"},
+                ],
+            },
+        ]
+
+        class MockResponse:
+            content = [type("Block", (), {"type": "text", "text": "A cat"})()]
+
+        result = _format_anthropic_conversation_for_storage(messages, MockResponse())
+        assert "[IMAGE]" in result
+        assert "USER: What is this?" in result
+
+    def test_document_placeholder(self):
+        """Test that document content blocks get a placeholder."""
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "document", "source": {"type": "base64", "data": "..."}},
+                    {"type": "text", "text": "Summarize"},
+                ],
+            },
+        ]
+
+        class MockResponse:
+            content = [type("Block", (), {"type": "text", "text": "Summary here"})()]
+
+        result = _format_anthropic_conversation_for_storage(messages, MockResponse())
+        assert "[DOCUMENT]" in result
+        assert "USER: Summarize" in result
+
+    def test_image_in_tool_result(self):
+        """Test that images in tool results get a placeholder."""
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "content": [
+                            {"type": "text", "text": "Screenshot taken"},
+                            {"type": "image", "source": {"type": "base64", "data": "..."}},
+                        ],
+                    }
+                ],
+            },
+        ]
+
+        class MockResponse:
+            content = [type("Block", (), {"type": "text", "text": "I see"})()]
+
+        result = _format_anthropic_conversation_for_storage(messages, MockResponse())
+        assert "TOOL_RESULT: Screenshot taken [IMAGE]" in result
+
+    def test_dict_style_response(self):
+        """Test formatting with TypedDict-style response (dict, not object)."""
+        messages = [{"role": "user", "content": "Hello"}]
+        response = {
+            "content": [
+                {"type": "text", "text": "Hi there!"},
+            ]
+        }
+
+        result = _format_anthropic_conversation_for_storage(messages, response)
+        assert "USER: Hello" in result
+        assert "ASSISTANT: Hi there!" in result
+
 
 class TestCallback:
     """Tests for the HindsightCallback class."""

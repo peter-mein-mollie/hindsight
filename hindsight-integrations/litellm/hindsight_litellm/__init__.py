@@ -623,6 +623,41 @@ async def _wrapped_acompletion(*args, **kwargs):
     return response
 
 
+def _extract_anthropic_block_text(block) -> Optional[str]:
+    """Extract storage-friendly text from a single Anthropic content block.
+
+    Handles both object-style (hasattr) and dict-style blocks for:
+    text, tool_use, tool_result, thinking, image, document.
+    """
+    # Determine block type
+    if hasattr(block, "type"):
+        btype = block.type
+    elif isinstance(block, dict):
+        btype = block.get("type")
+    else:
+        return None
+
+    if btype == "text":
+        text = getattr(block, "text", None) or (block.get("text") if isinstance(block, dict) else None)
+        return f"ASSISTANT: {text}" if text else None
+    elif btype == "tool_use":
+        name = getattr(block, "name", "") or (block.get("name", "") if isinstance(block, dict) else "")
+        inp = getattr(block, "input", "") or (block.get("input", "") if isinstance(block, dict) else "")
+        return f"ASSISTANT_TOOL_CALLS: {name}({inp})"
+    elif btype == "thinking":
+        thinking = getattr(block, "thinking", None) or (block.get("thinking") if isinstance(block, dict) else None)
+        if thinking:
+            return f"THINKING: {thinking}"
+    elif btype == "redacted_thinking":
+        return "THINKING: [redacted]"
+    elif btype == "image":
+        return "[IMAGE]"
+    elif btype == "document":
+        return "[DOCUMENT]"
+
+    return None
+
+
 def _format_anthropic_conversation_for_storage(
     messages: List[dict],
     response,
@@ -630,7 +665,7 @@ def _format_anthropic_conversation_for_storage(
     """Format an Anthropic /v1/messages conversation for storage to Hindsight.
 
     Handles Anthropic-specific content block format (type: text, tool_use,
-    tool_result) and response.content[] instead of response.choices[].message.
+    tool_result, thinking, image, document) and response.content[] blocks.
     """
     items = []
 
@@ -644,45 +679,100 @@ def _format_anthropic_conversation_for_storage(
         elif isinstance(content, list):
             text_parts = []
             for block in content:
-                if isinstance(block, dict):
-                    if block.get("type") == "text":
-                        text_parts.append(block.get("text", ""))
-                    elif block.get("type") == "tool_result":
-                        result_content = block.get("content", "")
-                        if isinstance(result_content, list):
-                            result_content = " ".join(
-                                b.get("text", "")
-                                for b in result_content
-                                if isinstance(b, dict) and b.get("type") == "text"
-                            )
-                        items.append(f"TOOL_RESULT: {result_content}")
-                    elif block.get("type") == "tool_use":
-                        items.append(
-                            f"ASSISTANT_TOOL_CALLS: {block.get('name', '')}({block.get('input', '')})"
-                        )
+                if not isinstance(block, dict):
+                    continue
+                btype = block.get("type")
+                if btype == "text":
+                    text_parts.append(block.get("text", ""))
+                elif btype == "tool_result":
+                    result_content = block.get("content", "")
+                    if isinstance(result_content, list):
+                        parts = []
+                        for b in result_content:
+                            if isinstance(b, dict):
+                                if b.get("type") == "text":
+                                    parts.append(b.get("text", ""))
+                                elif b.get("type") == "image":
+                                    parts.append("[IMAGE]")
+                        result_content = " ".join(parts)
+                    items.append(f"TOOL_RESULT: {result_content}")
+                elif btype == "tool_use":
+                    items.append(
+                        f"ASSISTANT_TOOL_CALLS: {block.get('name', '')}({block.get('input', '')})"
+                    )
+                elif btype == "image":
+                    items.append("[IMAGE]")
+                elif btype == "document":
+                    items.append("[DOCUMENT]")
             if text_parts:
                 label = "USER" if role == "USER" else "ASSISTANT"
                 items.append(f"{label}: {' '.join(text_parts)}")
 
     # Add assistant response from Anthropic response format
-    if hasattr(response, "content") and response.content:
-        for block in response.content:
-            if hasattr(block, "type"):
-                if block.type == "text" and hasattr(block, "text"):
-                    items.append(f"ASSISTANT: {block.text}")
-                elif block.type == "tool_use":
-                    name = getattr(block, "name", "")
-                    inp = getattr(block, "input", "")
-                    items.append(f"ASSISTANT_TOOL_CALLS: {name}({inp})")
-            elif isinstance(block, dict):
-                if block.get("type") == "text":
-                    items.append(f"ASSISTANT: {block.get('text', '')}")
-                elif block.get("type") == "tool_use":
-                    items.append(
-                        f"ASSISTANT_TOOL_CALLS: {block.get('name', '')}({block.get('input', '')})"
-                    )
+    # Response can be object-style or TypedDict-style
+    response_content = None
+    if hasattr(response, "content"):
+        response_content = response.content
+    elif isinstance(response, dict):
+        response_content = response.get("content")
+
+    if response_content:
+        for block in response_content:
+            text = _extract_anthropic_block_text(block)
+            if text:
+                items.append(text)
 
     return "\n\n".join(items)
+
+
+async def _anthropic_streaming_collector(async_iterator, messages, model):
+    """Wrap an Anthropic streaming AsyncIterator to collect content and store on completion.
+
+    Yields chunks unchanged while collecting text content. When the stream
+    finishes, stores the conversation to Hindsight in a background thread.
+    """
+    collected_text: List[str] = []
+
+    async for chunk in async_iterator:
+        # Collect text deltas from SSE events
+        # Anthropic streams use content_block_delta events with text_delta type
+        if isinstance(chunk, dict):
+            delta = chunk.get("delta", {})
+            if delta.get("type") == "text_delta":
+                collected_text.append(delta.get("text", ""))
+        elif hasattr(chunk, "delta"):
+            delta = chunk.delta
+            if hasattr(delta, "text"):
+                collected_text.append(delta.text)
+
+        yield chunk
+
+    # Stream finished — store if we collected content
+    config = get_config()
+    defaults = get_defaults()
+    if config and config.store_conversations and defaults and defaults.bank_id and collected_text:
+        assistant_text = "".join(collected_text)
+        if assistant_text:
+            # Build a minimal items list for storage
+            items = []
+            for msg in messages:
+                role = msg.get("role", "").upper()
+                content = msg.get("content", "")
+                if isinstance(content, str) and content:
+                    label = "USER" if role == "USER" else "ASSISTANT"
+                    items.append(f"{label}: {content}")
+                elif isinstance(content, list):
+                    text_parts = [
+                        b.get("text", "")
+                        for b in content
+                        if isinstance(b, dict) and b.get("type") == "text"
+                    ]
+                    if text_parts:
+                        label = "USER" if role == "USER" else "ASSISTANT"
+                        items.append(f"{label}: {' '.join(text_parts)}")
+            items.append(f"ASSISTANT: {assistant_text}")
+            conversation_text = "\n\n".join(items)
+            _store_conversation_from_text(conversation_text, model, defaults)
 
 
 async def _wrapped_anthropic_messages(*args, **kwargs):
@@ -691,7 +781,10 @@ async def _wrapped_anthropic_messages(*args, **kwargs):
     Handles the Anthropic /v1/messages format where:
     - system is a top-level kwarg, not in the messages list
     - Response uses content[] blocks instead of choices[].message
+    - Streaming returns an AsyncIterator instead of a complete response
     """
+    import asyncio
+
     config = get_config()
 
     # Extract hindsight-specific kwargs
@@ -701,6 +794,7 @@ async def _wrapped_anthropic_messages(*args, **kwargs):
     messages = kwargs.get("messages", [])
     system = kwargs.get("system")
     model = kwargs.get("model", "unknown")
+    is_streaming = kwargs.get("stream", False)
 
     # Step 1: Inject memories
     if config and config.inject_memories and messages:
@@ -726,10 +820,15 @@ async def _wrapped_anthropic_messages(*args, **kwargs):
     # Step 2: Call original
     response = await _original_anthropic_messages(*args, **kwargs)
 
-    # Step 3: Store conversation
+    # Step 3: Store conversation (or wrap streaming response)
     if config and config.store_conversations:
         final_messages = kwargs.get("messages", messages)
-        if final_messages:
+
+        if is_streaming and asyncio.iscoroutine(response) or hasattr(response, "__aiter__"):
+            # Streaming: wrap the iterator to collect and store on completion
+            return _anthropic_streaming_collector(response, final_messages, model)
+        elif final_messages:
+            # Non-streaming: store immediately
             conversation_text = _format_anthropic_conversation_for_storage(
                 final_messages, response
             )
