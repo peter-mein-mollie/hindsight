@@ -156,6 +156,7 @@ _enabled = False
 # Store original functions for restoration
 _original_completion = None
 _original_acompletion = None
+_original_anthropic_messages = None
 
 
 @dataclass
@@ -622,10 +623,183 @@ async def _wrapped_acompletion(*args, **kwargs):
     return response
 
 
+def _format_anthropic_conversation_for_storage(
+    messages: List[dict],
+    response,
+) -> str:
+    """Format an Anthropic /v1/messages conversation for storage to Hindsight.
+
+    Handles Anthropic-specific content block format (type: text, tool_use,
+    tool_result) and response.content[] instead of response.choices[].message.
+    """
+    items = []
+
+    for msg in messages:
+        role = msg.get("role", "").upper()
+        content = msg.get("content", "")
+
+        if isinstance(content, str) and content:
+            label = "USER" if role == "USER" else "ASSISTANT"
+            items.append(f"{label}: {content}")
+        elif isinstance(content, list):
+            text_parts = []
+            for block in content:
+                if isinstance(block, dict):
+                    if block.get("type") == "text":
+                        text_parts.append(block.get("text", ""))
+                    elif block.get("type") == "tool_result":
+                        result_content = block.get("content", "")
+                        if isinstance(result_content, list):
+                            result_content = " ".join(
+                                b.get("text", "")
+                                for b in result_content
+                                if isinstance(b, dict) and b.get("type") == "text"
+                            )
+                        items.append(f"TOOL_RESULT: {result_content}")
+                    elif block.get("type") == "tool_use":
+                        items.append(
+                            f"ASSISTANT_TOOL_CALLS: {block.get('name', '')}({block.get('input', '')})"
+                        )
+            if text_parts:
+                label = "USER" if role == "USER" else "ASSISTANT"
+                items.append(f"{label}: {' '.join(text_parts)}")
+
+    # Add assistant response from Anthropic response format
+    if hasattr(response, "content") and response.content:
+        for block in response.content:
+            if hasattr(block, "type"):
+                if block.type == "text" and hasattr(block, "text"):
+                    items.append(f"ASSISTANT: {block.text}")
+                elif block.type == "tool_use":
+                    name = getattr(block, "name", "")
+                    inp = getattr(block, "input", "")
+                    items.append(f"ASSISTANT_TOOL_CALLS: {name}({inp})")
+            elif isinstance(block, dict):
+                if block.get("type") == "text":
+                    items.append(f"ASSISTANT: {block.get('text', '')}")
+                elif block.get("type") == "tool_use":
+                    items.append(
+                        f"ASSISTANT_TOOL_CALLS: {block.get('name', '')}({block.get('input', '')})"
+                    )
+
+    return "\n\n".join(items)
+
+
+async def _wrapped_anthropic_messages(*args, **kwargs):
+    """Wrapper for litellm.anthropic_messages with memory injection and storage.
+
+    Handles the Anthropic /v1/messages format where:
+    - system is a top-level kwarg, not in the messages list
+    - Response uses content[] blocks instead of choices[].message
+    """
+    config = get_config()
+
+    # Extract hindsight-specific kwargs
+    custom_query = kwargs.pop("hindsight_query", None)
+    custom_reflect_context = kwargs.pop("hindsight_reflect_context", None)
+
+    messages = kwargs.get("messages", [])
+    system = kwargs.get("system")
+    model = kwargs.get("model", "unknown")
+
+    # Step 1: Inject memories
+    if config and config.inject_memories and messages:
+        try:
+            injected = _inject_memories(
+                messages,
+                custom_query=custom_query,
+                custom_reflect_context=custom_reflect_context,
+            )
+            # _inject_memories outputs OpenAI format (system message at index 0).
+            # For Anthropic, move it to the top-level `system` kwarg instead.
+            if injected and injected[0].get("role") == "system":
+                memory_content = injected[0]["content"]
+                injected = injected[1:]
+                if system:
+                    kwargs["system"] = f"{system}\n\n{memory_content}"
+                else:
+                    kwargs["system"] = memory_content
+                kwargs["messages"] = injected
+        except Exception as e:
+            raise HindsightError(f"Failed to inject memories: {e}") from e
+
+    # Step 2: Call original
+    response = await _original_anthropic_messages(*args, **kwargs)
+
+    # Step 3: Store conversation
+    if config and config.store_conversations:
+        final_messages = kwargs.get("messages", messages)
+        if final_messages:
+            conversation_text = _format_anthropic_conversation_for_storage(
+                final_messages, response
+            )
+            if conversation_text:
+                defaults = get_defaults()
+                if defaults and defaults.bank_id:
+                    _store_conversation_from_text(
+                        conversation_text, model, defaults
+                    )
+
+    return response
+
+
+def _store_conversation_from_text(
+    conversation_text: str,
+    model: str,
+    defaults,
+) -> None:
+    """Store a pre-formatted conversation text to Hindsight.
+
+    Reuses the same background-thread storage pattern as _store_conversation.
+    """
+    config = get_config()
+    if not config or not defaults or not defaults.bank_id:
+        return
+
+    if config.sync_storage:
+        try:
+            content_to_store = conversation_text
+            if defaults.effective_document_id:
+                existing_content = _get_existing_document_content(
+                    defaults.bank_id, defaults.effective_document_id, config.verbose
+                )
+                if existing_content:
+                    content_to_store = f"{existing_content}\n\n{conversation_text}"
+
+            retain(
+                content=content_to_store,
+                bank_id=defaults.bank_id,
+                context=f"conversation:litellm:{model}",
+                document_id=defaults.effective_document_id,
+                tags=defaults.tags,
+                metadata={"source": "litellm", "model": model},
+            )
+            if config.verbose:
+                _storage_logger.info(f"Stored conversation to bank: {defaults.bank_id}")
+        except Exception as e:
+            raise HindsightError(f"Failed to store conversation: {e}") from e
+        return
+
+    thread = threading.Thread(
+        target=_store_conversation_sync,
+        args=(
+            conversation_text,
+            defaults.bank_id,
+            defaults.effective_document_id,
+            defaults.tags,
+            model,
+            config.verbose,
+        ),
+        daemon=True,
+    )
+    thread.start()
+
+
 def enable() -> None:
     """Enable Hindsight memory integration with LiteLLM.
 
-    This monkeypatches litellm.completion and litellm.acompletion to:
+    This monkeypatches litellm.completion, litellm.acompletion, and
+    litellm.anthropic_messages to:
     1. Inject relevant memories into prompts before LLM calls
     2. Store conversations to Hindsight after successful LLM calls
 
@@ -656,7 +830,7 @@ def enable() -> None:
     Raises:
         RuntimeError: If configure() or set_defaults() hasn't been called
     """
-    global _enabled, _original_completion, _original_acompletion
+    global _enabled, _original_completion, _original_acompletion, _original_anthropic_messages
 
     if _enabled:
         return  # Already enabled
@@ -680,6 +854,11 @@ def enable() -> None:
     litellm.completion = _wrapped_completion
     litellm.acompletion = _wrapped_acompletion
 
+    # Also patch anthropic_messages for Anthropic /v1/messages format
+    if hasattr(litellm, "anthropic_messages"):
+        _original_anthropic_messages = litellm.anthropic_messages
+        litellm.anthropic_messages = _wrapped_anthropic_messages
+
     _enabled = True
 
     if config.verbose:
@@ -696,7 +875,7 @@ def disable() -> None:
         >>> from hindsight_litellm import disable
         >>> disable()  # Stop memory integration
     """
-    global _enabled, _original_completion, _original_acompletion
+    global _enabled, _original_completion, _original_acompletion, _original_anthropic_messages
 
     if not _enabled:
         return  # Already disabled
@@ -708,6 +887,9 @@ def disable() -> None:
     if _original_acompletion is not None:
         litellm.acompletion = _original_acompletion
         _original_acompletion = None
+    if _original_anthropic_messages is not None:
+        litellm.anthropic_messages = _original_anthropic_messages
+        _original_anthropic_messages = None
 
     # Close cached HTTP client to avoid "Unclosed client session" warnings
     _close_client()

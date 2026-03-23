@@ -14,6 +14,7 @@ from hindsight_litellm import (
     is_configured,
     reset_config,
     MemoryInjectionMode,
+    _format_anthropic_conversation_for_storage,
 )
 from hindsight_litellm.callbacks import HindsightCallback
 
@@ -162,6 +163,121 @@ class TestEnableDisable:
 
         # Should still be enabled
         assert is_enabled() is True
+
+
+class TestEnableAnthropicMessages:
+    """Tests for anthropic_messages monkeypatch in enable/disable."""
+
+    def setup_method(self):
+        cleanup()
+
+    def teardown_method(self):
+        cleanup()
+
+    def test_enable_patches_anthropic_messages(self):
+        """Test that enable() patches litellm.anthropic_messages."""
+        import litellm
+
+        original = litellm.anthropic_messages
+        configure(hindsight_api_url="http://localhost:8888")
+        enable()
+
+        assert litellm.anthropic_messages is not original
+        assert is_enabled() is True
+
+    def test_disable_restores_anthropic_messages(self):
+        """Test that disable() restores litellm.anthropic_messages."""
+        import litellm
+
+        original = litellm.anthropic_messages
+        configure(hindsight_api_url="http://localhost:8888")
+        enable()
+        disable()
+
+        assert litellm.anthropic_messages is original
+
+
+class TestFormatAnthropicConversation:
+    """Tests for _format_anthropic_conversation_for_storage."""
+
+    def test_simple_text_messages(self):
+        """Test formatting simple text messages."""
+        messages = [
+            {"role": "user", "content": "Hello"},
+        ]
+
+        class MockResponse:
+            content = [type("Block", (), {"type": "text", "text": "Hi there!"})()]
+
+        result = _format_anthropic_conversation_for_storage(messages, MockResponse())
+        assert "USER: Hello" in result
+        assert "ASSISTANT: Hi there!" in result
+
+    def test_content_blocks(self):
+        """Test formatting messages with content blocks."""
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "What is 2+2?"},
+                ],
+            },
+        ]
+
+        class MockResponse:
+            content = [type("Block", (), {"type": "text", "text": "4"})()]
+
+        result = _format_anthropic_conversation_for_storage(messages, MockResponse())
+        assert "USER: What is 2+2?" in result
+        assert "ASSISTANT: 4" in result
+
+    def test_tool_use_in_response(self):
+        """Test formatting tool_use blocks in response."""
+        messages = [{"role": "user", "content": "Search for cats"}]
+
+        class MockResponse:
+            content = [
+                type(
+                    "Block",
+                    (),
+                    {"type": "tool_use", "name": "search", "input": {"q": "cats"}},
+                )()
+            ]
+
+        result = _format_anthropic_conversation_for_storage(messages, MockResponse())
+        assert "ASSISTANT_TOOL_CALLS: search(" in result
+
+    def test_tool_result_in_messages(self):
+        """Test formatting tool_result blocks in messages."""
+        messages = [
+            {"role": "user", "content": "Search for cats"},
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "content": "Found 3 cats",
+                    }
+                ],
+            },
+        ]
+
+        class MockResponse:
+            content = [type("Block", (), {"type": "text", "text": "Here are the cats"})()]
+
+        result = _format_anthropic_conversation_for_storage(messages, MockResponse())
+        assert "TOOL_RESULT: Found 3 cats" in result
+
+    def test_empty_response(self):
+        """Test formatting with empty response content."""
+        messages = [{"role": "user", "content": "Hello"}]
+
+        class MockResponse:
+            content = []
+
+        result = _format_anthropic_conversation_for_storage(messages, MockResponse())
+        assert "USER: Hello" in result
+        assert "ASSISTANT" not in result
 
 
 class TestCallback:
